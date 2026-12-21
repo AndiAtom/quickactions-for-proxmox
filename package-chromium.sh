@@ -5,9 +5,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 VERSION=$(python3 -c 'import json; print(json.load(open("manifest.json"))["version"])')
-OUT="web-ext-artifacts/quickactions-for-proxmox-chromium-${VERSION}.zip"
+OUT="${1:-web-ext-artifacts/quickactions-for-proxmox-chromium-${VERSION}.zip}"
 
-mkdir -p web-ext-artifacts
+mkdir -p "$(dirname "$OUT")"
 rm -f "$OUT"
 
 zip -r -q "$OUT" \

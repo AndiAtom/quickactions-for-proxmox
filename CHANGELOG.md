@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.5.1 — Robustness & Reliability (2026-12-21)
+
+Hardening pass ahead of the Chrome Web Store listing — no visual changes.
+
+- **Background / service worker** — config and URL normalization (trim whitespace,
+  strip trailing slashes, only `http://`/`https://`, whitelist themes/sort options,
+  clamp refresh interval); 15 s request timeout via `AbortController`; clear error
+  messages for 401 (one retry with fresh stored config), 403 (no retry, permission
+  hints), other HTTP statuses, invalid JSON, network failures and timeouts; safe
+  error-body parsing for non-JSON responses
+- **New `testConnection` action** — tests an unsaved form config without writing it
+  to storage; `getBackupStorages` accepts an optional config override; explicit
+  configs never fall back to stored credentials on 401
+- **Input validation** — validates node, guest type, VMID, power command, snapshot
+  name, backup list and storage; URL-encodes node names in all API paths
+- **Options page** — "Test connection" no longer saves the config; normalized URL
+  is written back on save; old origin permission is revoked when the PVE URL moves;
+  buttons always recover after errors; stale status timers can no longer clear
+  newer messages
+- **Popup** — load coalescing prevents overlapping refreshes and auto-refresh
+  pauses during confirmation dialogs and running actions; confirm dialog supports
+  Escape (cancels) and focuses Cancel; backup footer button no longer keeps its
+  loading state after success; guards for missing/invalid background responses
+- **Packaging** — `package-chromium.sh` now accepts an optional output path
+- Verified with unit harnesses and live Chromium 156 headless E2E tests against a
+  mock Proxmox VE API (401/403/500, invalid JSON, 15 s timeout, load coalescing,
+  Escape confirm, shutdown, backup button reset, test-without-save, save
+  normalization)
+
 ## v0.5.0 — Chromium Support (2026-12-21)
 
 - **Chromium/Chrome compatibility** — the extension now also loads and runs in

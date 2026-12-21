@@ -27,15 +27,31 @@ const elBackup = document.getElementById("backup-btn");
 // --- State ---
 let currentResources = [];
 
+// Load / action coordination (prevents overlapping loads and auto-refresh races)
+let loadInFlight = false;      // a resource load is currently running
+let loadQueued = false;        // a manual/post-action reload arrived while in flight
+let loadDrainPromise = null;   // promise of the current drain loop (for queued callers)
+let actionInProgress = 0;      // number of confirmed actions currently executing
+
 // --- Helpers ---
 
 /**
  * Sends a message to the service worker and returns the result.
+ * Rejects when the background is unreachable or returns no usable response.
  * @param {Object} message
  * @returns {Promise<Object>} - { success: boolean, data?: any, error?: string }
  */
-function sendMessage(message) {
-  return ext.runtime.sendMessage(message);
+async function sendMessage(message) {
+  let response;
+  try {
+    response = await ext.runtime.sendMessage(message);
+  } catch {
+    throw new Error("Background service unavailable — reload the extension and try again");
+  }
+  if (response === null || typeof response !== "object") {
+    throw new Error("No response from the extension background");
+  }
+  return response;
 }
 
 // --- Confirm overlay (replaces window.confirm — the native dialog breaks the popup) ---
@@ -45,6 +61,19 @@ const elConfirmMessage = document.getElementById("confirm-message");
 const elConfirmOk = document.getElementById("confirm-ok");
 const elConfirmCancel = document.getElementById("confirm-cancel");
 
+let confirmOpen = false;
+
+/**
+ * True while a confirmation overlay is visible.
+ * @returns {boolean}
+ */
+function isConfirmOpen() {
+  return (
+    confirmOpen ||
+    (elConfirmOverlay !== null && !elConfirmOverlay.classList.contains("hidden"))
+  );
+}
+
 /**
  * Shows a confirmation dialog as an overlay in the popup.
  * @param {string} title - action, e.g. "Shutdown", "Backup"
@@ -52,7 +81,13 @@ const elConfirmCancel = document.getElementById("confirm-cancel");
  * @returns {Promise<boolean>} - true if confirmed
  */
 function confirmAction(title, detail) {
+  // Only one dialog at a time — a second request resolves to "cancelled"
+  if (isConfirmOpen()) return Promise.resolve(false);
+  confirmOpen = true;
+
   return new Promise((resolve) => {
+    const previousFocus = document.activeElement;
+
     elConfirmMessage.textContent = detail
       ? `${title}: ${detail}`
       : title;
@@ -60,16 +95,37 @@ function confirmAction(title, detail) {
     elConfirmOverlay.classList.remove("hidden");
 
     const cleanup = (result) => {
+      confirmOpen = false;
       elConfirmOverlay.classList.add("hidden");
       elConfirmOk.removeEventListener("click", onOk);
       elConfirmCancel.removeEventListener("click", onCancel);
+      document.removeEventListener("keydown", onKeyDown, true);
+      // Restore focus to whatever had it before the dialog opened
+      if (
+        previousFocus &&
+        previousFocus !== document.body &&
+        previousFocus.isConnected &&
+        typeof previousFocus.focus === "function"
+      ) {
+        previousFocus.focus();
+      }
       resolve(result);
     };
     const onOk = () => cleanup(true);
     const onCancel = () => cleanup(false);
+    const onKeyDown = (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        cleanup(false);
+      }
+    };
 
     elConfirmOk.addEventListener("click", onOk);
     elConfirmCancel.addEventListener("click", onCancel);
+    document.addEventListener("keydown", onKeyDown, true);
+
+    // Keyboard users land on the safe choice (Cancel)
+    elConfirmCancel.focus();
   });
 }
 
@@ -453,13 +509,14 @@ async function handlePowerAction(node, type, vmid, powerAction, resName, btn) {
 
   if (!(await confirmAction(labels[powerAction], `"${resName}"`))) return;
 
+  actionInProgress++;
   const restoreBtn = setButtonLoading(btn);
   try {
     const res = await sendMessage({ action: "powerAction", node, type, vmid, powerAction });
     if (res.success) {
       // Update path (no full render) — this entry gets fresh buttons on status change;
       // the loading button stays in place as feedback until then
-      await loadResources(true);
+      await loadResources(false);
       restoreBtn(); // in case the entry was not rebuilt (status unchanged)
     } else {
       restoreBtn();
@@ -468,6 +525,8 @@ async function handlePowerAction(node, type, vmid, powerAction, resName, btn) {
   } catch (err) {
     restoreBtn();
     showError(`${labels[powerAction]} failed: ${err.message}`);
+  } finally {
+    actionInProgress--;
   }
 }
 
@@ -476,6 +535,7 @@ async function handleSnapshot(node, type, vmid, resName, btn) {
 
   if (!(await confirmAction("Snapshot", `"${resName}" — Name: ${snapname}`))) return;
 
+  actionInProgress++;
   const restoreBtn = setButtonLoading(btn);
   try {
     const res = await sendMessage({ action: "createSnapshot", node, type, vmid, snapname });
@@ -488,6 +548,8 @@ async function handleSnapshot(node, type, vmid, resName, btn) {
   } catch (err) {
     restoreBtn();
     showError(`Snapshot failed: ${err.message}`);
+  } finally {
+    actionInProgress--;
   }
 }
 
@@ -507,6 +569,7 @@ async function handleBackup() {
   const detail = `${selectedResources.length} guests: ${selectedResources.map(r => r.name).join(", ")}`;
   if (!(await confirmAction("Backup", detail))) return;
 
+  actionInProgress++;
   const restoreBtn = setButtonLoading(elBackup);
   try {
     const config = await sendMessage({ action: "getConfig" });
@@ -515,7 +578,7 @@ async function handleBackup() {
       showError("Could not load the config");
       return;
     }
-    const storage = config.data.backupStorage;
+    const storage = config.data && config.data.backupStorage;
     if (!storage) {
       restoreBtn();
       showError("No backup storage configured — please choose one in the settings");
@@ -526,6 +589,9 @@ async function handleBackup() {
     const vmList = selectedResources.map(r => ({ node: r.node, vmid: r.vmid }));
     const res = await sendMessage({ action: "triggerBackup", vmList, storage });
     if (res.success) {
+      // Restore the footer button before the checkbox reset rebuilds it,
+      // otherwise the loading class/spinner would persist
+      restoreBtn();
       // Reset the checkboxes after the backup
       document.querySelectorAll(".backup-checkbox:checked").forEach(cb => { cb.checked = false; });
       updateBackupButton();
@@ -536,6 +602,8 @@ async function handleBackup() {
   } catch (err) {
     restoreBtn();
     showError(`Backup failed: ${err.message}`);
+  } finally {
+    actionInProgress--;
   }
 }
 
@@ -799,7 +867,7 @@ function pulseRefreshIcon() {
   icon.classList.add("refresh-pulse");
 }
 
-async function loadResources(isAutoRefresh = false) {
+async function doLoadResources(isAutoRefresh = false) {
   // No loading spinner on auto-refresh (flickers) — instead
   // the refresh icon in the footer rotates briefly as tick feedback
   if (isAutoRefresh) {
@@ -813,7 +881,13 @@ async function loadResources(isAutoRefresh = false) {
     // Config check first — without config, go straight to the options hint
     const cfg = await sendMessage({ action: "getConfig" });
     if (!cfg.success) {
-      showError(cfg.error);
+      elStatus.className = "status-stopped";
+      showError(cfg.error || "Unknown error");
+      return;
+    }
+    if (!cfg.data || typeof cfg.data !== "object") {
+      elStatus.className = "status-stopped";
+      showError("Unexpected response from the extension background");
       return;
     }
     const { pveUrl, apiTokenId, apiTokenSecret } = cfg.data;
@@ -826,6 +900,11 @@ async function loadResources(isAutoRefresh = false) {
 
     if (!res.success) {
       showError(res.error || "Unknown error");
+      elStatus.className = "status-stopped";
+      return;
+    }
+    if (!Array.isArray(res.data)) {
+      showError("Unexpected response from the extension background");
       elStatus.className = "status-stopped";
       return;
     }
@@ -879,8 +958,76 @@ async function loadResources(isAutoRefresh = false) {
     elList.replaceChildren(frag);
     updateBackupButton();
   } catch (err) {
-    showError(err.message);
+    showError(err && err.message ? err.message : "Unexpected error");
     elStatus.className = "status-stopped";
+  }
+}
+
+/**
+ * Runs one or more resource loads in a single drain loop.
+ * A queued reload (manual refresh / post-action) is executed once after
+ * the current load, so concurrent callers coalesce into one extra run.
+ * @param {boolean} isAutoRefresh
+ * @returns {Promise<void>}
+ */
+async function drainLoads(isAutoRefresh) {
+  loadInFlight = true;
+  let auto = isAutoRefresh;
+  try {
+    do {
+      if (loadQueued) {
+        loadQueued = false;
+        auto = false; // queued reloads are manual/post-action → never skipped
+      }
+      // Never redraw underneath a confirmation dialog or a running action
+      if (auto && (isConfirmOpen() || actionInProgress > 0)) break;
+      try {
+        await doLoadResources(auto);
+      } catch (err) {
+        showError(err && err.message ? err.message : "Unexpected error");
+        elStatus.className = "status-stopped";
+      }
+    } while (loadQueued);
+  } finally {
+    loadInFlight = false;
+  }
+}
+
+/**
+ * Loads and renders the resource list.
+ * - Auto-refresh ticks return silently while a load, dialog or action is active.
+ * - Manual/post-action calls during a load wait for it and run once afterwards.
+ * @param {boolean} [isAutoRefresh=false]
+ * @returns {Promise<void>}
+ */
+async function loadResources(isAutoRefresh = false) {
+  const autoTick = isAutoRefresh === true;
+
+  if (autoTick) {
+    if (loadInFlight || loadQueued || isConfirmOpen() || actionInProgress > 0) {
+      return;
+    }
+  }
+
+  if (loadInFlight) {
+    loadQueued = true;
+    // Wait for the running drain, which picks up the queued reload itself
+    if (loadDrainPromise) {
+      try {
+        await loadDrainPromise;
+      } catch {
+        /* drainLoads handles its own errors */
+      }
+    }
+    return;
+  }
+
+  const drainPromise = drainLoads(autoTick);
+  loadDrainPromise = drainPromise;
+  try {
+    await drainPromise;
+  } finally {
+    if (loadDrainPromise === drainPromise) loadDrainPromise = null;
   }
 }
 
@@ -892,7 +1039,7 @@ function showError(msg) {
 
 // --- Event Listeners ---
 
-elRefresh.addEventListener("click", loadResources);
+elRefresh.addEventListener("click", () => { loadResources(); });
 elBackup.addEventListener("click", handleBackup);
 
 // --- Init ---
@@ -901,7 +1048,7 @@ elBackup.addEventListener("click", handleBackup);
 (async () => {
   try {
     const cfg = await sendMessage({ action: "getConfig" });
-    if (cfg.success) {
+    if (cfg.success && cfg.data && typeof cfg.data === "object") {
       if (cfg.data.theme === "light") {
         document.body.classList.add("theme-light");
       } else if (cfg.data.theme === "nord") {
@@ -921,7 +1068,7 @@ elBackup.addEventListener("click", handleBackup);
       }
       // Auto-refresh: interval in seconds, 0 = disabled
       const interval = Number(cfg.data.refreshInterval !== undefined ? cfg.data.refreshInterval : 30);
-      if (interval > 0) {
+      if (Number.isFinite(interval) && interval > 0) {
         window.setInterval(() => loadResources(true), interval * 1000);
       }
     }

@@ -37,16 +37,87 @@ function sendMessage(message) {
 }
 
 /**
- * Extracts the origin (scheme + host + port) from a URL.
+ * Normalizes and validates a PVE URL.
+ * Trims whitespace, strips trailing slashes and only accepts http(s) URLs.
+ * @param {string} value
+ * @returns {string|null} - normalized URL, or null if invalid
+ */
+function normalizePveUrl(value) {
+  if (typeof value !== "string") return null;
+
+  const trimmed = value.trim().replace(/\/+$/, "");
+  if (!trimmed) return null;
+
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  return trimmed;
+}
+
+/**
+ * Extracts the origin (scheme + host + port) from an http(s) URL.
  * @param {string} url
  * @returns {string|null} - e.g. "https://pve.example.com:8006"
  */
 function extractOrigin(url) {
+  if (typeof url !== "string") return null;
+
   try {
-    return new URL(url).origin;
+    const parsed = new URL(url.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.origin;
   } catch {
     return null;
   }
+}
+
+/**
+ * Reads and validates the connection fields from the form.
+ * @returns {{pveUrl?: string, tokenId?: string, tokenSecret?: string, error?: string}}
+ */
+function readConnectionForm() {
+  const rawPveUrl = elPveUrl.value.trim();
+  const tokenId = elTokenId.value.trim();
+  const tokenSecret = elTokenSecret.value.trim();
+
+  if (!rawPveUrl || !tokenId || !tokenSecret) {
+    return { error: "Please fill in all connection details" };
+  }
+
+  const pveUrl = normalizePveUrl(rawPveUrl);
+  if (!pveUrl) {
+    return { error: "Invalid PVE URL — must be a valid http:// or https:// address" };
+  }
+
+  return { pveUrl, tokenId, tokenSecret };
+}
+
+/**
+ * Builds a config object from validated connection fields and the form state.
+ * @param {string} pveUrl - normalized PVE URL
+ * @param {string} tokenId
+ * @param {string} tokenSecret
+ * @returns {Object}
+ */
+function buildConfig(pveUrl, tokenId, tokenSecret) {
+  return {
+    pveUrl,
+    apiTokenId: tokenId,
+    apiTokenSecret: tokenSecret,
+    backupStorage: elBackupStorage.value || "",
+    theme: elTheme.value,
+    sortBy: elSortBy.value,
+    statusFirst: elStatusFirst.checked,
+    refreshInterval: Number(elRefreshInterval.value)
+  };
 }
 
 /**
@@ -80,7 +151,7 @@ async function revokeAllHostPermissions() {
 async function loadConfig() {
   try {
     const res = await sendMessage({ action: "getConfig" });
-    if (res.success) {
+    if (res && res.success && res.data) {
       const config = res.data;
       elPveUrl.value = config.pveUrl || "";
       elTokenId.value = config.apiTokenId || "";
@@ -97,6 +168,8 @@ async function loadConfig() {
         elBackupStorage.disabled = false;
         await loadBackupStorages(config.backupStorage);
       }
+    } else if (res && res.error) {
+      showStatus(`Loading failed: ${res.error}`, "error");
     }
   } catch (err) {
     showStatus(`Loading failed: ${err.message}`, "error");
@@ -104,66 +177,72 @@ async function loadConfig() {
 }
 
 /**
- * Tests the connection to PVE (query resources).
+ * Tests the connection to PVE using the current (unsaved) form values.
+ * The stored config is not modified.
  */
 async function testConnection() {
+  elTestResult.textContent = "";
+  elTestResult.className = "test-result";
+
   elTestConnection.disabled = true;
   elTestConnection.textContent = "Testing...";
-  elTestResult.textContent = "";
 
-  const pveUrl = elPveUrl.value.trim();
-  const tokenId = elTokenId.value.trim();
-  const tokenSecret = elTokenSecret.value.trim();
-
-  if (!pveUrl || !tokenId || !tokenSecret) {
-    showTestResult("Please fill in all connection details", "error");
-    return;
-  }
-
-  // 1. Request the host permission (user gesture = this click)
-  const granted = await requestHostPermission(pveUrl);
-  if (!granted) {
-    showTestResult("Host permission denied — the add-on does not work without access to the PVE URL", "error");
-    return;
-  }
-
-  // 2. Test the connection with the current form values
-  //    (temporarily save the config, then load resources)
-  await sendMessage({
-    action: "saveConfig",
-    config: {
-      pveUrl,
-      apiTokenId: tokenId,
-      apiTokenSecret: tokenSecret,
-      backupStorage: elBackupStorage.value || "",
-      theme: elTheme.value,
-      sortBy: elSortBy.value,
-      statusFirst: elStatusFirst.checked,
-      refreshInterval: Number(elRefreshInterval.value)
+  try {
+    const { pveUrl, tokenId, tokenSecret, error } = readConnectionForm();
+    if (error) {
+      showTestResult(error, "error");
+      return;
     }
-  });
 
-  const res = await sendMessage({ action: "getResources" });
-  if (res.success) {
-    const count = Array.isArray(res.data) ? res.data.length : 0;
-    showTestResult(`✓ Connection OK — ${count} resources found`, "success");
-    elBackupStorage.disabled = false;
-    await loadBackupStorages(elBackupStorage.value);
-  } else {
-    showTestResult(`✗ ${res.error}`, "error");
+    // 1. Request the host permission FIRST (Chrome requires the click's user gesture)
+    const granted = await requestHostPermission(pveUrl);
+    if (!granted) {
+      showTestResult("Host permission denied — the add-on does not work without access to the PVE URL", "error");
+      return;
+    }
+
+    // 2. Test the connection with the form config (not persisted by background)
+    const config = buildConfig(pveUrl, tokenId, tokenSecret);
+    const res = await sendMessage({ action: "testConnection", config });
+    if (res && res.success) {
+      const count = Array.isArray(res.data) ? res.data.length : 0;
+      showTestResult(`✓ Connection OK — ${count} resources found`, "success");
+      elBackupStorage.disabled = false;
+      await loadBackupStorages(elBackupStorage.value, config);
+    } else {
+      showTestResult(`✗ ${res && res.error ? res.error : "Connection test failed"}`, "error");
+    }
+  } catch (err) {
+    showTestResult(`✗ ${err.message}`, "error");
+  } finally {
+    elTestConnection.disabled = false;
+    elTestConnection.textContent = "🔌 Test connection";
   }
 }
 
 /**
  * Loads available backup storages from PVE and fills the dropdown.
  * @param {string} [currentVal] - restore the currently selected value
+ * @param {Object} [overrideConfig] - use this config instead of the stored one
  */
-async function loadBackupStorages(currentVal) {
+async function loadBackupStorages(currentVal, overrideConfig) {
   try {
-    const res = await sendMessage({ action: "getBackupStorages" });
-    if (res.success) {
-      elBackupStorage.innerHTML = '<option value="">— Please choose —</option>';
-      res.data.forEach(storage => {
+    const message = { action: "getBackupStorages" };
+    if (overrideConfig) {
+      message.config = overrideConfig;
+    }
+
+    const res = await sendMessage(message);
+    if (res && res.success) {
+      // Static placeholder option, built without innerHTML to keep DOM insertion safe
+      elBackupStorage.textContent = "";
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "— Please choose —";
+      elBackupStorage.appendChild(placeholder);
+
+      const storages = Array.isArray(res.data) ? res.data : [];
+      storages.forEach(storage => {
         const opt = document.createElement("option");
         opt.value = storage.storage;
         opt.textContent = `${storage.storage} (${storage.type})`;
@@ -171,7 +250,7 @@ async function loadBackupStorages(currentVal) {
       });
       elBackupStorage.value = currentVal || "";
     } else {
-      showStatus(`Loading storages failed: ${res.error}`, "error");
+      showStatus(`Loading storages failed: ${res && res.error ? res.error : "Unknown error"}`, "error");
     }
   } catch (err) {
     showStatus(`Loading storages failed: ${err.message}`, "error");
@@ -182,50 +261,69 @@ async function loadBackupStorages(currentVal) {
  * Saves the current configuration (+ host permission for the URL).
  */
 async function saveConfig() {
-  const pveUrl = elPveUrl.value.trim();
-  const tokenId = elTokenId.value.trim();
-  const tokenSecret = elTokenSecret.value.trim();
-
-  if (!pveUrl || !tokenId || !tokenSecret) {
-    showStatus("Please fill in all connection details", "error");
+  const { pveUrl, tokenId, tokenSecret, error } = readConnectionForm();
+  if (error) {
+    showStatus(error, "error");
     return;
   }
 
-  // Validate the URL
-  if (!extractOrigin(pveUrl)) {
-    showStatus("Invalid PVE URL", "error");
+  const newOrigin = extractOrigin(pveUrl);
+  if (!newOrigin) {
+    showStatus("Invalid PVE URL — must be a valid http:// or https:// address", "error");
     return;
   }
 
-  // Request the host permission for the URL (if not done yet)
-  const granted = await requestHostPermission(pveUrl);
-  if (!granted) {
-    showStatus("Host permission denied — configuration not saved", "error");
-    return;
-  }
-
-  const config = {
-    pveUrl,
-    apiTokenId: tokenId,
-    apiTokenSecret: tokenSecret,
-    backupStorage: elBackupStorage.value,
-    theme: elTheme.value,
-    sortBy: elSortBy.value,
-    statusFirst: elStatusFirst.checked,
-    refreshInterval: Number(elRefreshInterval.value)
-  };
+  const originalLabel = elSave.textContent;
+  elSave.disabled = true;
+  elSave.textContent = "Saving...";
 
   try {
-    const res = await sendMessage({ action: "saveConfig", config });
-    if (res.success) {
-      showStatus("Saved ✓", "success");
-    } else {
-      showStatus(`Saving failed: ${res.error}`, "error");
+    // Request the host permission FIRST (Chrome requires the click's user gesture)
+    const granted = await requestHostPermission(pveUrl);
+    if (!granted) {
+      showStatus("Host permission denied — configuration not saved", "error");
+      return;
     }
+
+    // Remember the previously configured origin to release its permission later
+    let oldOrigin = null;
+    try {
+      const oldRes = await sendMessage({ action: "getConfig" });
+      if (oldRes && oldRes.success && oldRes.data) {
+        oldOrigin = extractOrigin(oldRes.data.pveUrl || "");
+      }
+    } catch {
+      // Best-effort only — a missing old config must not block saving
+    }
+
+    const config = buildConfig(pveUrl, tokenId, tokenSecret);
+    const res = await sendMessage({ action: "saveConfig", config });
+    if (!res || !res.success) {
+      showStatus(`Saving failed: ${res && res.error ? res.error : "Unknown error"}`, "error");
+      return;
+    }
+
+    // Release the old origin's host permission if the URL moved (best-effort)
+    if (oldOrigin && oldOrigin !== newOrigin) {
+      try {
+        await ext.permissions.remove({ origins: [oldOrigin + "/*"] });
+      } catch {
+        // Ignore — revocation is best-effort and must not fail the save
+      }
+    }
+
+    elPveUrl.value = pveUrl;
+    showStatus("Saved ✓", "success");
   } catch (err) {
     showStatus(`Saving failed: ${err.message}`, "error");
+  } finally {
+    elSave.disabled = false;
+    elSave.textContent = originalLabel;
   }
 }
+
+// --- Status timer ---
+let saveStatusTimer = null;
 
 /**
  * Shows a status message.
@@ -233,12 +331,19 @@ async function saveConfig() {
  * @param {string} type - "success" or "error"
  */
 function showStatus(msg, type) {
+  if (saveStatusTimer !== null) {
+    clearTimeout(saveStatusTimer);
+  }
   elSaveStatus.textContent = msg;
   elSaveStatus.className = `save-status ${type || ""}`;
-  setTimeout(() => {
+  const timerId = setTimeout(() => {
+    // Ignore stale callbacks — only the latest timer may clear the status
+    if (saveStatusTimer !== timerId) return;
     elSaveStatus.textContent = "";
     elSaveStatus.className = "save-status";
+    saveStatusTimer = null;
   }, 4000);
+  saveStatusTimer = timerId;
 }
 
 /**
@@ -249,8 +354,6 @@ function showStatus(msg, type) {
 function showTestResult(msg, type) {
   elTestResult.textContent = msg;
   elTestResult.className = `test-result ${type || ""}`;
-  elTestConnection.disabled = false;
-  elTestConnection.textContent = "🔌 Test connection";
 }
 
 /**

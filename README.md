@@ -108,7 +108,7 @@ web-ext sign    # sign for distribution
 
 - Load unpacked: `chrome://extensions` → Developer mode → **Load unpacked** → repo directory
 - Headless smoke test: `chromium --headless=new --no-sandbox --disable-extensions-except=$PWD --load-extension=$PWD --remote-debugging-port=9333 about:blank`
-- Package for the Chrome Web Store: `./package-chromium.sh` → writes `web-ext-artifacts/quickactions-for-proxmox-chromium-<version>.zip` (runtime files only, `manifest.json` at archive root)
+- Package for the Chrome Web Store: `./package-chromium.sh` → writes `web-ext-artifacts/quickactions-for-proxmox-chromium-<version>.zip` (runtime files only, `manifest.json` at archive root); pass an output path as first argument for custom builds
 
 Cross-browser notes: `background.js`, `popup.js` and `options.js` use `const ext = globalThis.browser ?? globalThis.chrome` instead of a bare `browser.*` namespace. `manifest.json` carries both `background.scripts` (Firefox) and `background.service_worker` (Chromium); Firefox ignores `service_worker` with a lint warning, Chromium ignores `scripts`.
 

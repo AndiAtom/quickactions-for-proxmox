@@ -31,6 +31,57 @@ const DEFAULT_CONFIG = {
   refreshInterval: 30 // auto-refresh in seconds; 0 = off
 };
 
+// --- Config normalization ---
+const VALID_THEMES = ["dark", "light", "nord", "oled", "dracula", "catppuccin", "tokyo-night", "solarized-dark", "monochrome"];
+const VALID_SORT_OPTIONS = ["name", "vmid", "status"];
+
+/**
+ * Normalizes a PVE base URL: trims whitespace, strips trailing slashes,
+ * accepts only http:// or https:// URLs. Invalid/empty input → "".
+ * @param {*} value
+ * @returns {string}
+ */
+function normalizePveUrl(value) {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return "";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+  return trimmed.replace(/\/+$/, "");
+}
+
+/** Trims a string field; non-strings fall back to "". */
+function normalizeString(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/**
+ * Normalizes a raw config object and fills missing/invalid values from DEFAULT_CONFIG.
+ * @param {Object} raw
+ * @returns {Object}
+ */
+function normalizeConfig(raw) {
+  const merged = { ...DEFAULT_CONFIG, ...(raw && typeof raw === "object" ? raw : {}) };
+  const parsedRefresh = Number.parseInt(merged.refreshInterval, 10);
+  return {
+    pveUrl: normalizePveUrl(merged.pveUrl),
+    apiTokenId: normalizeString(merged.apiTokenId),
+    apiTokenSecret: normalizeString(merged.apiTokenSecret),
+    backupStorage: normalizeString(merged.backupStorage),
+    theme: VALID_THEMES.includes(merged.theme) ? merged.theme : DEFAULT_CONFIG.theme,
+    sortBy: VALID_SORT_OPTIONS.includes(merged.sortBy) ? merged.sortBy : DEFAULT_CONFIG.sortBy,
+    statusFirst: typeof merged.statusFirst === "boolean" ? merged.statusFirst : DEFAULT_CONFIG.statusFirst,
+    refreshInterval: Number.isNaN(parsedRefresh)
+      ? DEFAULT_CONFIG.refreshInterval
+      : Math.min(3600, Math.max(0, parsedRefresh))
+  };
+}
+
 /**
  * Config cache with fallback — works around the MV3 event page problem:
  * After the idle timeout (~30s) the background page wakes up on the next
@@ -55,8 +106,26 @@ function debugLog(...args) {
 async function getConfig(forceRefresh = true) {
   if (!forceRefresh && configCache) return configCache;
   const stored = await ext.storage.local.get("pveConfig");
-  configCache = { ...DEFAULT_CONFIG, ...(stored.pveConfig || {}) };
+  configCache = normalizeConfig(stored.pveConfig || {});
   return configCache;
+}
+
+/**
+ * Normalizes and persists the configuration, then refreshes the cache.
+ * A non-empty but invalid PVE URL is rejected instead of being silently dropped.
+ * @param {Object} raw
+ * @returns {Promise<Object>} - normalized config
+ */
+async function saveConfig(raw) {
+  const rawUrl = raw && raw.pveUrl != null ? raw.pveUrl : "";
+  const rawUrlEmpty = typeof rawUrl === "string" && !rawUrl.trim();
+  if (!rawUrlEmpty && !normalizePveUrl(rawUrl)) {
+    throw new Error("Invalid PVE URL — must be a valid http:// or https:// URL");
+  }
+  const normalized = normalizeConfig(raw);
+  await ext.storage.local.set({ pveConfig: normalized });
+  configCache = normalized;
+  return normalized;
 }
 
 // Reload the config cache when the event page wakes up
@@ -82,18 +151,56 @@ function buildAuthHeader(config) {
   return `PVEAPIToken=${config.apiTokenId}=${config.apiTokenSecret}`;
 }
 
+const REQUEST_TIMEOUT_MS = 15000;
+
 /**
- * Central fetch function for the Proxmox API — with 401 retry:
+ * Safely extracts an error detail from a failed PVE response.
+ * Never throws on non-JSON bodies (e.g. a reverse-proxy HTML error page).
+ * @param {Response} response
+ * @returns {Promise<string>}
+ */
+async function readErrorDetail(response) {
+  const fallback = response.statusText || "";
+  let text = "";
+  try {
+    text = await response.text();
+  } catch {
+    return fallback;
+  }
+  if (!text) return fallback;
+  try {
+    const body = JSON.parse(text);
+    if (typeof body === "string") return body.trim() || fallback;
+    if (body && typeof body === "object") {
+      if (body.errors && typeof body.errors === "object") {
+        const detail = Object.entries(body.errors)
+          .map(([key, value]) => `${key}: ${value}`)
+          .join("; ");
+        if (detail) return detail;
+      }
+      if (body.message) return String(body.message);
+      return fallback;
+    }
+  } catch {
+    // Not JSON — fall back to raw body text below.
+  }
+  return text.trim() || fallback;
+}
+
+/**
+ * Central fetch function for the Proxmox API — with timeout and 401 retry:
  * On auth errors the config is loaded fresh from storage once
  * (works around MV3 cold-start stale reads) and the request is retried.
  * @param {string} path - API path (without base URL), e.g. "/api2/json/cluster/resources"
  * @param {Object} options - fetch() options (method, body, etc.)
  * @param {Object} config - configuration (PVE URL, token)
  * @param {boolean} [isRetry=false] - internal retry marker
+ * @param {boolean} [allowFreshConfigRetry=true] - false for explicit/unsaved
+ *   configs (e.g. testConnection) so a 401 never falls back to stored settings
  * @returns {Promise<Object>} - parsed JSON response (data value)
- * @throws {Error} - on config, network, or API errors
+ * @throws {Error} - on config, network, timeout, or API errors
  */
-async function pveApiCall(path, options = {}, config, isRetry = false) {
+async function pveApiCall(path, options = {}, config, isRetry = false, allowFreshConfigRetry = true) {
   if (!isConfigured(config)) {
     throw new Error("Not configured — please enter the PVE URL and API token in the settings");
   }
@@ -110,65 +217,89 @@ async function pveApiCall(path, options = {}, config, isRetry = false) {
     "secretLen:", (config.apiTokenSecret || "").length);
 
   let response;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
     // credentials: 'omit' — deliberately NOT sending any cookies!
     // Otherwise the add-on silently authenticates via the PVE web UI session
     // (cookie auth), which lets GETs through but rejects POSTs with 401
     // without a CSRF token. The add-on shall authenticate via the API token ONLY.
-    response = await fetch(url, { ...options, headers, credentials: "omit" });
+    response = await fetch(url, {
+      ...options,
+      headers,
+      credentials: "omit",
+      signal: controller.signal
+    });
   } catch (err) {
+    if (controller.signal.aborted || (err && err.name === "AbortError")) {
+      throw new Error(`Request to PVE timed out after 15s (${config.pveUrl})`);
+    }
     // fetch throws on network errors (including TLS problems).
     // Most common cause: self-signed certificate without an accepted exception
     // in the Firefox profile (the URL must have been opened in the browser once).
-    throw new Error(`Connection to ${config.pveUrl} failed: ${err.message}. ` +
+    const reason = err && err.message ? err.message : String(err);
+    throw new Error(`Connection to ${config.pveUrl} failed: ${reason}. ` +
       "Hint: for a self-signed certificate the URL must be opened and accepted in the browser once.");
+  } finally {
+    clearTimeout(timer);
   }
 
-  if (response.status === 401 || response.status === 403) {
+  if (response.status === 401) {
     // Retry once with a freshly loaded config (MV3 cold-start fix)
-    if (!isRetry) {
+    if (!isRetry && allowFreshConfigRetry) {
       const freshConfig = await getConfig(true);
-      debugLog("401 — retry with fresh config",
-        "tokenLen:", (freshConfig.apiTokenId || "").length,
-        "secretLen:", (freshConfig.apiTokenSecret || "").length);
-      return pveApiCall(path, options, freshConfig, true);
+      if (isConfigured(freshConfig)) {
+        debugLog("401 — retry with fresh config",
+          "tokenLen:", (freshConfig.apiTokenId || "").length,
+          "secretLen:", (freshConfig.apiTokenSecret || "").length);
+        return pveApiCall(path, options, freshConfig, true);
+      }
     }
-    throw new Error("Authentication failed (401/403) — check the API token ID or secret");
+    throw new Error("Authentication failed (401) — check the API token ID and secret");
+  }
+
+  if (response.status === 403) {
+    // Permission problem, not a stale-config problem — do not retry.
+    const detail = await readErrorDetail(response);
+    throw new Error("Permission denied (403) — check the API token's role and permissions " +
+      "(VM.Audit, VM.PowerMgmt, VM.Snapshot, VM.Backup, Datastore.AllocateSpace)" +
+      (detail ? `: ${detail}` : ""));
   }
 
   if (!response.ok) {
-    let detail = "";
-    try {
-      const body = await response.json();
-      detail = body.errors
-        ? Object.entries(body.errors).map(([k, v]) => `${k}: ${v}`).join("; ")
-        : (body.message || JSON.stringify(body));
-    } catch { /* ignore parse errors */ }
+    const detail = await readErrorDetail(response);
     throw new Error(`PVE API ${response.status}: ${detail || response.statusText}`);
   }
 
-  const json = await response.json();
+  let json;
+  try {
+    json = JSON.parse(await response.text());
+  } catch {
+    throw new Error(`Invalid JSON response from PVE API (${url})`);
+  }
   // Proxmox wraps responses in { "data": [...] }
-  return json.data !== undefined ? json.data : json;
+  return json && json.data !== undefined ? json.data : json;
 }
 
 /**
  * Loads all VMs/LXCs including status.
  * @param {Object} config
+ * @param {boolean} [allowFreshConfigRetry=true]
  * @returns {Promise<Array>}
  */
-async function getResources(config) {
-  return pveApiCall("/api2/json/cluster/resources?type=vm", {}, config);
+async function getResources(config, allowFreshConfigRetry = true) {
+  return pveApiCall("/api2/json/cluster/resources?type=vm", {}, config, false, allowFreshConfigRetry);
 }
 
 /**
  * Loads all storages and filters for backup-capable ones (content contains "backup").
  * PVE 9: /storage?type=backup no longer exists — content filter instead.
  * @param {Object} config
+ * @param {boolean} [allowFreshConfigRetry=true]
  * @returns {Promise<Array>}
  */
-async function getBackupStorages(config) {
-  const storages = await pveApiCall("/api2/json/storage", {}, config);
+async function getBackupStorages(config, allowFreshConfigRetry = true) {
+  const storages = await pveApiCall("/api2/json/storage", {}, config, false, allowFreshConfigRetry);
   return storages.filter(s => (s.content || "").includes("backup"));
 }
 
@@ -277,6 +408,50 @@ async function getHostStatus(config) {
   return hosts;
 }
 
+// --- Input validation for guest actions ---
+const POWER_ACTIONS = ["start", "stop", "reboot", "shutdown"];
+const GUEST_TYPES = ["lxc", "qemu"];
+
+/** Validates a node name and returns it trimmed. */
+function validateNode(node) {
+  if (typeof node !== "string" || !node.trim()) {
+    throw new Error("Invalid node: must be a non-empty string");
+  }
+  return node.trim();
+}
+
+/** Validates a guest type ("lxc" or "qemu"). */
+function validateGuestType(type) {
+  if (!GUEST_TYPES.includes(type)) {
+    throw new Error(`Invalid type: ${String(type)} (expected ${GUEST_TYPES.join(" or ")})`);
+  }
+  return type;
+}
+
+/** Validates a VMID (positive integer). */
+function validateVmid(vmid) {
+  if (!Number.isInteger(vmid) || vmid <= 0) {
+    throw new Error("Invalid vmid: must be a positive integer");
+  }
+  return vmid;
+}
+
+/** Validates a non-empty string field and returns it trimmed. */
+function validateNonEmptyString(value, label) {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error(`Invalid ${label}: must be a non-empty string`);
+  }
+  return value.trim();
+}
+
+/** Validates a power action command. */
+function validatePowerCmd(cmd) {
+  if (!POWER_ACTIONS.includes(cmd)) {
+    throw new Error(`Invalid power action: ${String(cmd)} (expected ${POWER_ACTIONS.join(", ")})`);
+  }
+  return cmd;
+}
+
 /**
  * Executes a power action (start/stop/reboot/shutdown).
  * @param {Object} config
@@ -286,7 +461,11 @@ async function getHostStatus(config) {
  * @param {string} cmd - "start" | "stop" | "reboot" | "shutdown"
  */
 async function doPowerAction(config, node, type, vmid, cmd) {
-  await pveApiCall(`/api2/json/nodes/${node}/${type}/${vmid}/status/${cmd}`, { method: "POST" }, config);
+  const validNode = validateNode(node);
+  validateGuestType(type);
+  validateVmid(vmid);
+  validatePowerCmd(cmd);
+  await pveApiCall(`/api2/json/nodes/${encodeURIComponent(validNode)}/${type}/${vmid}/status/${cmd}`, { method: "POST" }, config);
 }
 
 /**
@@ -300,12 +479,16 @@ async function doPowerAction(config, node, type, vmid, cmd) {
  * @param {string} snapname - e.g. "qa-20260910-143000"
  */
 async function createSnapshot(config, node, type, vmid, snapname) {
+  const validNode = validateNode(node);
+  validateGuestType(type);
+  validateVmid(vmid);
+  const baseName = validateNonEmptyString(snapname, "snapshot name");
   const maxRetries = 5;
-  let currentName = snapname;
+  let currentName = baseName;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      await pveApiCall(`/api2/json/nodes/${node}/${type}/${vmid}/snapshot`, {
+      await pveApiCall(`/api2/json/nodes/${encodeURIComponent(validNode)}/${type}/${vmid}/snapshot`, {
         method: "POST",
         body: `snapname=${encodeURIComponent(currentName)}`
       }, config);
@@ -315,7 +498,7 @@ async function createSnapshot(config, node, type, vmid, snapname) {
       const isCollision = err.message.includes("already in use") ||
                           err.message.includes("exist");
       if (isCollision && attempt < maxRetries) {
-        currentName = `${snapname}-${attempt + 1}`;
+        currentName = `${baseName}-${attempt + 1}`;
         continue;
       }
       throw err; // other error, or retries exhausted
@@ -331,16 +514,30 @@ async function createSnapshot(config, node, type, vmid, snapname) {
  * @param {string} storage - PVE storage name
  */
 async function triggerBackup(config, vmList, storage) {
+  if (!Array.isArray(vmList) || vmList.length === 0) {
+    throw new Error("Invalid vmList: must be a non-empty array");
+  }
+  const validStorage = validateNonEmptyString(storage, "storage");
+  const targets = vmList.map((vm) => {
+    if (!vm || typeof vm !== "object") {
+      throw new Error("Invalid vmList entry: expected { node, vmid }");
+    }
+    return {
+      node: validateNode(vm.node),
+      vmid: validateVmid(vm.vmid)
+    };
+  });
+
   // Group by node
   const byNode = {};
-  for (const { node, vmid } of vmList) {
+  for (const { node, vmid } of targets) {
     (byNode[node] = byNode[node] || []).push(vmid);
   }
   // One vzdump per node — PVE 9: the parameter is called "vmid" (singular, comma-separated)
   for (const [node, vmids] of Object.entries(byNode)) {
-    await pveApiCall(`/api2/json/nodes/${node}/vzdump`, {
+    await pveApiCall(`/api2/json/nodes/${encodeURIComponent(node)}/vzdump`, {
       method: "POST",
-      body: `vmid=${encodeURIComponent(vmids.join(","))}&storage=${encodeURIComponent(storage)}&mode=snapshot&compress=zstd`
+      body: `vmid=${encodeURIComponent(vmids.join(","))}&storage=${encodeURIComponent(validStorage)}&mode=snapshot&compress=zstd`
     }, config);
   }
 }
@@ -389,8 +586,21 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         }
 
+        case "testConnection": {
+          // Test the supplied config without saving it to storage.
+          const testConfig = normalizeConfig(message.config);
+          if (!isConfigured(testConfig)) {
+            throw new Error("Not configured — please enter the PVE URL and API token in the settings");
+          }
+          const data = await getResources(testConfig, false);
+          sendResponse({ success: true, data });
+          break;
+        }
+
         case "getBackupStorages": {
-          const data = await getBackupStorages(config);
+          const hasOverride = message.config != null;
+          const storageConfig = hasOverride ? normalizeConfig(message.config) : config;
+          const data = await getBackupStorages(storageConfig, !hasOverride);
           sendResponse({ success: true, data });
           break;
         }
@@ -403,7 +613,7 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         case "saveConfig": {
-          await ext.storage.local.set({ pveConfig: message.config });
+          await saveConfig(message.config);
           sendResponse({ success: true });
           break;
         }
