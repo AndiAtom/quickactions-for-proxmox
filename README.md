@@ -1,3 +1,5 @@
+![QuickActions for Proxmox VE — title banner](assets/banner.png)
+
 # QuickActions for Proxmox Virtual Environment
 
 A Firefox and Chromium extension that puts your entire Proxmox VE cluster in your toolbar — see the status of all your VMs and containers at a glance and control them with one click.
@@ -81,7 +83,7 @@ The token needs permissions for: `VM.Audit`, `VM.PowerMgmt`, `VM.Snapshot`, `VM.
 
 ## Privacy
 
-This extension collects and transmits **no data**. All credentials stay locally in your browser (`browser.storage.local`). Communication happens exclusively between your browser and your Proxmox server — no third parties involved.
+This extension collects and transmits **no data**. All credentials stay locally in your browser (extension storage). Communication happens exclusively between your browser and your Proxmox server — no third parties involved. See [PRIVACY.md](PRIVACY.md) for the full privacy policy.
 
 # Install
 
