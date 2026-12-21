@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.5.2 — Clean Packaging (2026-12-21)
+
+Same code as v0.5.1, re-packaged with a clean Firefox XPI.
+
+- v0.5.1's XPI accidentally bundled local repo material (Chrome Web Store
+  screenshots/promo assets, `CHROME-WEB-STORE-LISTING.md`, the README banner) —
+  it was 3.0 MB instead of ~56 KB and was only briefly public on AMO
+- v0.5.2 ships the identical runtime code with the XPI limited to the extension,
+  README, CHANGELOG, PRIVACY and LICENSE
+- v0.5.1 has no GitHub/Forgejo release; v0.5.2 is the release for the
+  robustness work below
+
 ## v0.5.1 — Robustness & Reliability (2026-12-21)
 
 Hardening pass ahead of the Chrome Web Store listing — no visual changes.
