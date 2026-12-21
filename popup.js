@@ -11,6 +11,11 @@
  *   - All actions with a confirm dialog (shutdown/reboot/start/snapshot/backup)
  */
 
+// --- Cross-browser API namespace ---
+// Firefox: `browser` (promise-based). Chromium: `chrome` (promise-based for
+// the APIs used here in modern versions); newer Chromium also has `browser`.
+const ext = globalThis.browser ?? globalThis.chrome;
+
 // --- DOM References ---
 const elLoading = document.getElementById("loading");
 const elError = document.getElementById("error");
@@ -30,7 +35,7 @@ let currentResources = [];
  * @returns {Promise<Object>} - { success: boolean, data?: any, error?: string }
  */
 function sendMessage(message) {
-  return browser.runtime.sendMessage(message);
+  return ext.runtime.sendMessage(message);
 }
 
 // --- Confirm overlay (replaces window.confirm — the native dialog breaks the popup) ---
@@ -388,7 +393,7 @@ function renderNotConfigured() {
   btn.className = "btn-primary";
   btn.textContent = "⚙ Open settings";
   btn.addEventListener("click", () => {
-    browser.runtime.openOptionsPage();
+    ext.runtime.openOptionsPage();
     window.close();
   });
 

@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.5.0 — Chromium Support (2026-12-21)
+
+- **Chromium/Chrome compatibility** — the extension now also loads and runs in
+  Chromium-based browsers (Chrome, Chromium, Brave, Edge) from the same codebase
+- Cross-browser API namespace: `const ext = globalThis.browser ?? globalThis.chrome`
+  in `background.js`, `popup.js` and `options.js` (works on Firefox, older Chromium
+  with `chrome` only, and newer Chromium with the `browser` alias)
+- `manifest.json`: `background` now declares both `scripts` (Firefox) and
+  `service_worker` (Chromium); each browser ignores the other's key
+- Added `package-chromium.sh` to build a Chrome Web Store upload ZIP with runtime
+  files only (`web-ext-artifacts/quickactions-for-proxmox-chromium-<version>.zip`)
+- Verified in Chromium 156: service worker starts, popup/options render, message
+  round-trips (`getConfig`/`saveConfig`/`getResources`) and host-permission patterns
+  (including port, e.g. `https://host:8006/*`) work
+- Firefox: same code, v0.5.0 appeared on the AMO listed channel
+- Not yet listed on the Chrome Web Store — install via *Load unpacked* for now
+
 ## v0.4.0 — Host System Monitor (2026-11-08)
 
 - **Host system monitor** — the PVE node itself now appears at the top of the

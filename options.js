@@ -1,12 +1,17 @@
 /**
  * options.js — settings page logic
  *
- * - Loads/saves the configuration (browser.storage.local)
+ * - Loads/saves the configuration (extension storage)
  * - Requests host permission for the entered PVE URL
- *   (optional_host_permissions → browser.permissions.request)
+ *   (optional_host_permissions → permissions.request)
  * - Connection test against PVE
  * - Backup storage dropdown from PVE (content filter "backup")
  */
+
+// --- Cross-browser API namespace ---
+// Firefox: `browser` (promise-based). Chromium: `chrome` (promise-based for
+// the APIs used here in modern versions); newer Chromium also has `browser`.
+const ext = globalThis.browser ?? globalThis.chrome;
 
 // --- DOM References ---
 const elPveUrl = document.getElementById("pve-url");
@@ -28,7 +33,7 @@ const elSaveStatus = document.getElementById("save-status");
  * @returns {Promise<Object>}
  */
 function sendMessage(message) {
-  return browser.runtime.sendMessage(message);
+  return ext.runtime.sendMessage(message);
 }
 
 /**
@@ -54,7 +59,7 @@ async function requestHostPermission(pveUrl) {
   const origin = extractOrigin(pveUrl);
   if (!origin) return false;
 
-  const granted = await browser.permissions.request({ origins: [origin + "/*"] });
+  const granted = await ext.permissions.request({ origins: [origin + "/*"] });
   return granted;
 }
 
@@ -63,9 +68,9 @@ async function requestHostPermission(pveUrl) {
  * (Future URL changes get their own permission.)
  */
 async function revokeAllHostPermissions() {
-  const current = await browser.permissions.getAll();
+  const current = await ext.permissions.getAll();
   if (current.origins && current.origins.length > 0) {
-    await browser.permissions.remove({ origins: current.origins });
+    await ext.permissions.remove({ origins: current.origins });
   }
 }
 

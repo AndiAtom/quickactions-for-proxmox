@@ -12,6 +12,11 @@
  *   - the vzdump parameter is called "vmid" (singular, comma-separated)
  */
 
+// Cross-browser API namespace: Firefox exposes `browser` (promise-based),
+// Chromium exposes `chrome` (promise-based for all APIs used here since 95+).
+// Newer Chromium also ships a `browser` alias, but older builds only have `chrome`.
+const ext = globalThis.browser ?? globalThis.chrome;
+
 // --- Default config ---
 // Deliberately empty: no defaults for URLs/nodes — the user configures their own
 // PVE instance in the options (AMO-compliant, nothing hardcoded).
@@ -42,20 +47,20 @@ function debugLog(...args) {
 }
 
 /**
- * Loads the stored configuration from browser.storage.local.
+ * Loads the stored configuration from extension storage.
  * Falls back to DEFAULT_CONFIG for missing values.
  * @param {boolean} [forceRefresh=true] - ignore the cache and reload
  * @returns {Promise<Object>}
  */
 async function getConfig(forceRefresh = true) {
   if (!forceRefresh && configCache) return configCache;
-  const stored = await browser.storage.local.get("pveConfig");
+  const stored = await ext.storage.local.get("pveConfig");
   configCache = { ...DEFAULT_CONFIG, ...(stored.pveConfig || {}) };
   return configCache;
 }
 
 // Reload the config cache when the event page wakes up
-browser.runtime.onStartup.addListener(() => { configCache = null; });
+ext.runtime.onStartup.addListener(() => { configCache = null; });
 // Patrol: also reload the cache on every top-level message received,
 // since the page can sleep between messages (see the message handler below).
 
@@ -344,7 +349,7 @@ async function triggerBackup(config, vmList, storage) {
 // The popup and options page send messages to the service worker.
 // Each message has an `action` property that selects the handler.
 
-browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
+ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // Async handler — must return true for an async response
   (async () => {
     try {
@@ -398,7 +403,7 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         case "saveConfig": {
-          await browser.storage.local.set({ pveConfig: message.config });
+          await ext.storage.local.set({ pveConfig: message.config });
           sendResponse({ success: true });
           break;
         }

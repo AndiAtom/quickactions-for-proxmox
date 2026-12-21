@@ -1,6 +1,6 @@
 # QuickActions for Proxmox Virtual Environment
 
-A Firefox extension that puts your entire Proxmox VE cluster in your toolbar — see the status of all your VMs and containers at a glance and control them with one click.
+A Firefox and Chromium extension that puts your entire Proxmox VE cluster in your toolbar — see the status of all your VMs and containers at a glance and control them with one click.
 
 > **Note:** This project is not affiliated with, endorsed by, or sponsored by Proxmox Server Solutions GmbH. "Proxmox" and "Proxmox Virtual Environment" are registered trademarks of Proxmox Server Solutions GmbH.
 
@@ -68,7 +68,7 @@ The token needs permissions for: `VM.Audit`, `VM.PowerMgmt`, `VM.Snapshot`, `VM.
 
 1. Open the extension options (right-click the toolbar icon → *Manage Extension* → *Extension Options*)
 2. Enter your Proxmox URL, token ID and token secret
-3. Click **Test connection** — Firefox will ask for permission to access your Proxmox server (this happens only once)
+3. Click **Test connection** — the browser will ask for permission to access your Proxmox server (this happens only once)
 4. Select your backup storage from the dropdown
 
 > **Note:** If your Proxmox server uses a self-signed certificate, open the URL once in a regular browser tab and accept the certificate before testing the connection.
@@ -76,7 +76,7 @@ The token needs permissions for: `VM.Audit`, `VM.PowerMgmt`, `VM.Snapshot`, `VM.
 ## Requirements
 
 - Proxmox VE 7+ (tested with PVE 9.2)
-- Firefox 140+
+- Firefox 140+ or Chromium-based browser (Chrome, Chromium, Brave, Edge — modern Manifest V3 build)
 - An API token with the permissions listed above
 
 ## Privacy
@@ -85,16 +85,30 @@ This extension collects and transmits **no data**. All credentials stay locally 
 
 # Install
 
-Get it from the [Firefox Add-ons store](https://addons.mozilla.org/firefox/addon/52707fd186ef4ffdb449/) — or grab a signed XPI from the [releases page](https://github.com/AndiAtom/quickactions-for-proxmox/releases).
+**Firefox:** Get it from the [Firefox Add-ons store](https://addons.mozilla.org/firefox/addon/52707fd186ef4ffdb449/) — or grab a signed XPI from the [releases page](https://github.com/AndiAtom/quickactions-for-proxmox/releases).
+
+**Chromium / Chrome:** Not on the Chrome Web Store yet. Load it unpacked from a checkout or the release ZIP:
+
+1. Open `chrome://extensions`
+2. Enable **Developer mode** (top right)
+3. Click **Load unpacked** and select the repository directory (or unpack `quickactions-for-proxmox-chromium-<version>.zip` and select that folder)
 
 ## Development
 
 ```bash
 npm install -g web-ext
-web-ext lint    # validate
+web-ext lint    # validate (Firefox)
 web-ext run     # test in Firefox (hot reload)
 web-ext sign    # sign for distribution
 ```
+
+### Chromium / Chrome
+
+- Load unpacked: `chrome://extensions` → Developer mode → **Load unpacked** → repo directory
+- Headless smoke test: `chromium --headless=new --no-sandbox --disable-extensions-except=$PWD --load-extension=$PWD --remote-debugging-port=9333 about:blank`
+- Package for the Chrome Web Store: `./package-chromium.sh` → writes `web-ext-artifacts/quickactions-for-proxmox-chromium-<version>.zip` (runtime files only, `manifest.json` at archive root)
+
+Cross-browser notes: `background.js`, `popup.js` and `options.js` use `const ext = globalThis.browser ?? globalThis.chrome` instead of a bare `browser.*` namespace. `manifest.json` carries both `background.scripts` (Firefox) and `background.service_worker` (Chromium); Firefox ignores `service_worker` with a lint warning, Chromium ignores `scripts`.
 
 ## Changelog
 
