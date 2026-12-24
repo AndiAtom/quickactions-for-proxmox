@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.5.3 — Clean Chromium Manifest (2026-12-25)
+
+- **Chromium package now uses a Chrome-clean manifest** — `package-chromium.sh` stages
+  the extension and rewrites `manifest.json` for Chromium: removes Firefox-only keys
+  (`browser_specific_settings`, `license`) and uses `background.service_worker` only
+  (no `background.scripts`)
+- Fixes the Chromium `chrome://extensions` warnings: MV2-looking `background.scripts`
+  and unrecognized manifest keys (`license`, `browser_specific_settings`)
+- The repo `manifest.json` stays unchanged for Firefox/AMO signing; the Chromium
+  manifest is generated only inside the store/upload ZIP
+- Runtime code is identical to v0.5.2 — packaging-only release, no functional changes
+
 ## v0.5.2 — Clean Packaging (2026-12-21)
 
 Same code as v0.5.1, re-packaged with a clean Firefox XPI.
